@@ -13,10 +13,12 @@ import { expirePendingCallLogDetails } from "../db/callLogDetails";
 import {
   findReferencedArtifacts,
   selectCallLogIdsBefore,
+  selectOldestArtifacts,
   selectOverflowArtifactPaths,
+  sumCallLogArtifactBytes,
 } from "./callLogsBoundedQueries";
 import { getCallLogsDir, deleteCallArtifact, type CallLogDetailState } from "./callLogArtifacts";
-import { getCallLogMaxEntries, getCallLogsTableMaxRows } from "../logEnv";
+import { getCallLogMaxEntries, getCallLogMaxTotalBytes, getCallLogsTableMaxRows } from "../logEnv";
 import { resolveCallLogRetentionDays } from "./callLogRetention";
 import { isSqlitePagerCorruptError, notePagerCorruption } from "../db/healthCheck";
 
@@ -267,6 +269,45 @@ export function cleanupOverflowCallLogFiles(
   }
 }
 
+/**
+ * Delete the oldest artifacts until the referenced bytes fit `maxBytes`.
+ * Bounded: at most `maxDeletes` artifacts per call. `maxBytes <= 0` disables the budget.
+ */
+export function cleanupCallLogArtifactsOverByteBudget(
+  baseDir: string | null = getCallLogsDir(),
+  maxBytes: number = getCallLogMaxTotalBytes(),
+  maxDeletes = CALL_LOG_ROTATE_BATCH_SIZE
+) {
+  if (!baseDir || !fs.existsSync(baseDir)) return 0;
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0 || maxDeletes <= 0) return 0;
+
+  try {
+    let total = sumCallLogArtifactBytes();
+    let deleted = 0;
+    while (total > maxBytes && deleted < maxDeletes) {
+      const page = selectOldestArtifacts(Math.min(DELETE_ID_CHUNK_SIZE, maxDeletes - deleted));
+      if (page.length === 0) break;
+      let progress = 0;
+      for (const artifact of page) {
+        if (total <= maxBytes || deleted >= maxDeletes) break;
+        if (takeOverflowArtifactSlot(artifact.artifact_relpath, baseDir)) {
+          progress++;
+          deleted++;
+          total -= artifact.artifact_size_bytes;
+        }
+      }
+      if (progress === 0) break;
+    }
+    return deleted;
+  } catch (error) {
+    console.error(
+      "[callLogs] Failed to prune artifacts over byte budget:",
+      (error as Error).message
+    );
+    return 0;
+  }
+}
+
 export function deleteCallLogsBefore(
   cutoff: string,
   maxDeletes = Number.POSITIVE_INFINITY
@@ -352,6 +393,10 @@ export function rotateCallLogs() {
     deleteCallLogsBefore(cutoff, CALL_LOG_ROTATE_BATCH_SIZE);
     trimCallLogsToMaxRows(getCallLogsTableMaxRows(), CALL_LOG_ROTATE_BATCH_SIZE);
     cleanupOverflowCallLogFiles(logsDir, getCallLogMaxEntries(), CALL_LOG_ROTATE_BATCH_SIZE);
+    const maxTotalBytes = getCallLogMaxTotalBytes();
+    if (maxTotalBytes > 0) {
+      cleanupCallLogArtifactsOverByteBudget(logsDir, maxTotalBytes, CALL_LOG_ROTATE_BATCH_SIZE);
+    }
     cleanupOrphanCallLogFiles(logsDir, {
       maxCandidates: CALL_LOG_ROTATE_BATCH_SIZE,
       maxScanEntries: CALL_LOG_ROTATE_BATCH_SIZE,
